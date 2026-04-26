@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Hooke Slack bot — Claude-powered via Socket Mode with conversational threads."""
+"""Slack ↔ Claude Code bridge. Messages in, claude -p --resume out."""
 from __future__ import annotations
 
-import logging
 import os
 import re
 import subprocess
@@ -13,190 +12,70 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path.home() / ".local/lib/python3"))
 
-env_file = Path.home() / ".env"
-for line in env_file.read_text().splitlines():
+for line in (Path.home() / ".env").read_text().splitlines():
     if "=" in line and not line.startswith("#"):
         k, v = line.split("=", 1)
         os.environ.setdefault(k.strip(), v.strip())
 
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
-from slack_sdk.errors import SlackApiError
-
-log = logging.getLogger("hooke-bot")
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
 app = App(token=os.environ["SLACK_BOT_TOKEN"])
 
-ALLOWED_TOOLS = "Bash,Read,Grep,Glob"
-CLAUDE_TIMEOUT = 180
-SLACK_MAX_LEN = 3900
-SYSTEM_CONTEXT = (
-    "You are a Slack bot running on Craig Russell's SLURM cluster at Recursion. "
-    "You have access to the cluster environment: squeue, wandb, git, gh, nvidia-smi, etc. "
-    "Keep responses short (under 300 words) and use Slack markdown formatting. "
-    "Working directory is Craig's home: /mnt/ps/home/CORP/craig.russell"
+HOME = str(Path.home())
+TOOLS = "Bash,Read,Grep,Glob"
+TIMEOUT = 180
+SYSTEM = (
+    "You are a Slack bot on Craig's SLURM cluster at Recursion. "
+    "You can run squeue, wandb, git, gh, nvidia-smi, etc. "
+    "Keep responses under 300 words, use Slack markdown. "
+    f"Working directory: {HOME}"
 )
 
-_thread_locks: dict[str, threading.Lock] = {}
-_locks_lock = threading.Lock()
 
-
-def _get_thread_lock(thread_ts: str) -> threading.Lock:
-    with _locks_lock:
-        if thread_ts not in _thread_locks:
-            _thread_locks[thread_ts] = threading.Lock()
-        return _thread_locks[thread_ts]
-
-
-def _session_id(thread_ts: str) -> str:
+def _sid(thread_ts: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"hooke-bot:{thread_ts}"))
 
 
-def ask_claude(prompt: str, thread_ts: str | None = None) -> str:
-    sid = _session_id(thread_ts) if thread_ts else None
-    cmd = [
-        "claude", "-p", prompt,
-        "--allowedTools", ALLOWED_TOOLS,
-        "--system-prompt", SYSTEM_CONTEXT,
-    ]
-    if sid:
-        cmd += ["--resume", sid]
+def _claude(prompt: str, thread_ts: str) -> str:
+    sid = _sid(thread_ts)
+    base = ["claude", "-p", prompt, "--allowedTools", TOOLS, "--system-prompt", SYSTEM]
     try:
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=CLAUDE_TIMEOUT,
-            cwd=str(Path.home()),
-        )
-        if result.returncode != 0 and sid:
-            log.info("--resume failed for %s, starting new session", sid)
-            cmd_new = [
-                "claude", "-p", prompt,
-                "--allowedTools", ALLOWED_TOOLS,
-                "--system-prompt", SYSTEM_CONTEXT,
-                "--session-id", sid,
-            ]
-            result = subprocess.run(
-                cmd_new, capture_output=True, text=True, timeout=CLAUDE_TIMEOUT,
-                cwd=str(Path.home()),
-            )
-        output = result.stdout.strip() or result.stderr.strip() or "(no response)"
-        return output
+        r = subprocess.run(base + ["--resume", sid],
+                           capture_output=True, text=True, timeout=TIMEOUT, cwd=HOME)
+        if r.returncode != 0:
+            r = subprocess.run(base + ["--session-id", sid],
+                               capture_output=True, text=True, timeout=TIMEOUT, cwd=HOME)
+        return (r.stdout.strip() or r.stderr.strip() or "(no response)")[:3900]
     except subprocess.TimeoutExpired:
-        return "_(timed out after 3 min)_"
+        return "_(timed out)_"
     except Exception as e:
-        log.exception("ask_claude failed")
         return f"_(error: {e})_"
 
 
-def _chunk_response(text: str) -> list[str]:
-    if len(text) <= SLACK_MAX_LEN:
-        return [text]
-    chunks = []
-    while text:
-        if len(text) <= SLACK_MAX_LEN:
-            chunks.append(text)
-            break
-        cut = text.rfind("\n", 0, SLACK_MAX_LEN)
-        if cut < SLACK_MAX_LEN // 2:
-            cut = SLACK_MAX_LEN
-        chunks.append(text[:cut])
-        text = text[cut:].lstrip("\n")
-    return chunks
-
-
-def run_cmd(cmd: str, timeout: int = 30) -> str:
-    try:
-        result = subprocess.run(
-            cmd, shell=True, capture_output=True, text=True, timeout=timeout,
-        )
-        output = result.stdout.strip() or result.stderr.strip() or "(no output)"
-        return output[:3000]
-    except subprocess.TimeoutExpired:
-        return "(timed out)"
-
-
-# === Quick slash commands (no Claude overhead) ===
-
-@app.command("/wandb")
-def wandb_check(ack, respond):
-    ack()
-    output = run_cmd(f"PYTHONPATH={Path.home()}/.local/lib/python3 {Path.home()}/bin/wandb-survivor-check 2>&1")
-    respond(f"```\n{output}\n```")
-
-
-@app.command("/squeue")
-def squeue_check(ack, respond):
-    ack()
-    output = run_cmd("squeue --me -o '%.10i %.9P %.20j %.8T %.10M %.9l %.6D %R'")
-    respond(f"*SLURM jobs:*\n```\n{output}\n```")
-
-
-@app.command("/tunnel")
-def tunnel_status(ack, respond):
-    ack()
-    state = run_cmd("cat ~/.tunnel-state 2>/dev/null || echo 'No state file'")
-    jobs = run_cmd("squeue --me --name=tunnel -o '%.10i %.8T %.10M %.9l %R'")
-    respond(f"*Tunnel state:*\n```\n{state}\n```\n*Jobs:*\n```\n{jobs}\n```")
-
-
-@app.command("/gpu")
-def gpu_status(ack, respond):
-    ack()
-    output = run_cmd("nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total --format=csv,noheader 2>/dev/null || echo 'No GPUs on this node'")
-    respond(f"*GPUs:*\n```\n{output}\n```")
-
-
-# === @mention → Claude (conversational in threads) ===
-
-def _handle_claude_message(text: str, event: dict, say, client):
+def _handle(text: str, event: dict, say):
     prompt = re.sub(r"<@[A-Z0-9]+>\s*", "", text).strip()
     if not prompt:
-        say("Ask me anything — I'm Claude running on Craig's SLURM cluster.")
         return
+    ts = event.get("thread_ts", event["ts"])
+    say("_thinking..._", thread_ts=ts)
 
-    thread_ts = event.get("thread_ts", event["ts"])
-    channel = event["channel"]
+    def go():
+        say(_claude(prompt, ts), thread_ts=ts)
 
-    thinking = client.chat_postMessage(
-        channel=channel, thread_ts=thread_ts, text="_thinking..._"
-    )
-
-    def respond():
-        lock = _get_thread_lock(thread_ts)
-        with lock:
-            response = ask_claude(prompt, thread_ts=thread_ts)
-
-        chunks = _chunk_response(response)
-        try:
-            client.chat_update(
-                channel=channel, ts=thinking["ts"], text=chunks[0]
-            )
-        except SlackApiError:
-            say(chunks[0], thread_ts=thread_ts)
-        for chunk in chunks[1:]:
-            say(chunk, thread_ts=thread_ts)
-
-    threading.Thread(target=respond, daemon=True).start()
+    threading.Thread(target=go, daemon=True).start()
 
 
 @app.event("app_mention")
-def handle_mention(event, say, client):
-    _handle_claude_message(event.get("text", ""), event, say, client)
+def mention(event, say):
+    _handle(event.get("text", ""), event, say)
 
 
 @app.event("message")
-def handle_dm(event, say, client):
-    if event.get("channel_type") != "im":
-        return
-    if event.get("bot_id"):
-        return
-    text = event.get("text", "").strip()
-    if not text:
-        return
-    _handle_claude_message(text, event, say, client)
+def dm(event, say):
+    if event.get("channel_type") == "im" and not event.get("bot_id"):
+        _handle(event.get("text", ""), event, say)
 
 
 if __name__ == "__main__":
-    print("Hooke bot starting (Socket Mode + Claude)...")
-    handler = SocketModeHandler(app, os.environ["SLACK_APP_TOKEN"])
-    handler.start()
+    SocketModeHandler(app, os.environ["SLACK_APP_TOKEN"]).start()
